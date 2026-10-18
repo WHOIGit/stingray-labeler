@@ -207,7 +207,14 @@ class BoxesMixin:
         item = rows[index]
         self.scene.clearSelection()
         item.setSelected(True)
-        self.view.ensureVisible(item.sceneBoundingRect(), 40, 40)
+        self._show_box(item)
+
+    def _show_box(self, item: BoxItem) -> None:
+        """Bring a chosen box into view: zoom to it when Auto-Zoom is on, otherwise just scroll to it."""
+        if self.auto_zoom_action.isChecked():
+            self.view.zoom_to_rect(item.sceneBoundingRect())
+        else:
+            self.view.ensureVisible(item.sceneBoundingRect(), 40, 40)
 
     def _shown_boxes(self, image_id: Any) -> list[dict[str, Any]]:
         """The boxes the image shows: the project's, or (copies of) the data version's being shown."""
@@ -519,7 +526,7 @@ class BoxesMixin:
         item = self.current_items[row]
         self.scene.clearSelection()
         item.setSelected(True)
-        self.view.ensureVisible(item)
+        self._show_box(item)
 
     def _status_changed(self, checked: bool) -> None:
         if not self._editing_allowed():

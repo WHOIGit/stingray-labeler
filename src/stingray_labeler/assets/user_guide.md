@@ -93,7 +93,7 @@ Only **uncompressed AVI** video can be read; frames are read directly, one at a 
 - **X** or **Delete** (or right-click the box → **Delete**) removes the selected box; it stays in the list in grey and can be restored.
 - **Background** marks an image with no objects; it can be ticked only when the image has no boxes.
 - **Ctrl+Z / Ctrl+Y** undo and redo edits on the image shown; moving to another image ends the step-by-step undo. Back on an image with unsaved box edits, **Ctrl+Z** puts its boxes back as last saved in one step (**Ctrl+Y** brings the edits back). Undoing back to the saved image clears its `*`. For older changes use Box History or data versions.
-- **Space + drag** or dragging with the middle mouse button pans; the mouse wheel zooms. A middle-button click (without dragging) works like **F**: automatic black/white levels, click again for the defaults.
+- **Space + drag** or dragging with the middle mouse button pans; Shift + mouse wheel zooms the image; the plain wheel changes the magnifier zoom while the magnifier is on (and does nothing otherwise). A middle-button click (without dragging) works like **F**: automatic black/white levels, click again for the defaults.
 
 ## Favorites
 
@@ -101,10 +101,7 @@ Only **uncompressed AVI** video can be read; frames are read directly, one at a 
 
 ## Setting the image state
 
-Click **Unverified**, **Review** or **Verified**, or use the keys:
-
-- **Shift+V** — Verified ↔ Review.
-- **C** — Review ↔ Unverified (on a Verified image, C sets Review).
+Click **Unverified**, **Review** or **Verified**, or press **Shift+V**, which switches between Verified and Review. To set an image to Unverified, click **Unverified**.
 
 Setting an image to Unverified keeps it in the project when it holds boxes, a favorite mark or earlier saved work; an empty image is left out at the next save.
 
@@ -209,9 +206,14 @@ Click a column to sort; **Copy** puts it all on the clipboard for a spreadsheet.
 ## View
 
 - **Image** — brightness, contrast, gamma, black and white points (all sliders), invert, and auto levels for the current image. **Reset Image** (Shift+F).
-- **Scale** — rulers, scale bar, pixel resolution, and **Calibrate from line…**: draw across a known length and enter it. The ruler is off until you tick it. Pixel resolution starts as *Not calibrated*: the ruler then counts image pixels and no scale bar can be drawn; once a resolution is set (typed in or calibrated), the ruler shows one unit chosen from the image's size (µm, mm, cm or m) that stays the same at any zoom, and the scale bar becomes available. The resolution applies to this session.
-- **Reference Lines** (Ctrl+R) — horizontal and vertical lines through the cursor in draw mode.
+- **Scale** — rulers, scale bar, pixel resolution, and **Calibrate from line…**: draw across a known length and enter it. The ruler is off until you tick it (Shift+R). Pixel resolution starts at *0* (not calibrated): the ruler then counts image pixels and no scale bar can be drawn; once a resolution is set (typed in or calibrated), the ruler shows one unit chosen from the image's size (µm, mm, cm or m) that stays the same at any zoom, and the scale bar becomes available. The resolution applies to this session.
+- **Auto-Zoom to Selected Box** — clicking a box, choosing it in the box list or stepping to it with **W / S** zooms to it; **Zoom Out to Whole Image** (Z) goes back. **Auto-Zoom Settings…** sets how much of the view the box fills and the most it zooms.
+- **Magnifier** (Shift+Z) — a window beside the cursor showing the original pixels around it, magnified. The plain mouse wheel changes its zoom. **Magnifier Settings…**: window size, zoom, round or square, and which side of the cursor it stays on.
+- **Section Grid** and **Section Grid Codes** (Shift+G: grid, again for the codes, again for off) — grid lines over the image with a code (A1, A2, B1, …: column letter, row number) in the middle of each cell, to keep track of the parts you have checked. **Section Grid Settings…**: columns, rows, line width, color and code size.
+- **Reference Lines** (Shift+X) — horizontal and vertical lines through the cursor, also at the center of the magnifier. **Reference Line Settings…**: line width and color.
 - **Selection Color…** — outline color of the selected box.
+
+Everything above starts off except auto-zoom. The on/off choices (and the ruler) and every setting are kept on this computer, for every project.
 
 ## Autosave and recovery
 
@@ -223,7 +225,7 @@ Made for the left hand on the keyboard and the right on the mouse. The single ke
 
 **Edit → Keyboard Shortcuts…** changes the single keys in the first table below (e.g. for a keyboard that is not QWERTY); **Restore Defaults** brings these back. They are kept on this computer, for every project. Arrows, Home / End, Delete, Esc, Enter, Space and the Ctrl shortcuts stay as they are. The tables below list the default keys.
 
-**Mouse** — left button: draw, select, drag; middle button: drag to pan, click for auto levels; wheel: zoom; right button: box menu.
+**Mouse** — left button: draw, select, drag; middle button: drag to pan, click for auto levels; Shift + wheel: zoom the image, wheel: magnifier zoom; right button: box menu.
 
 | Key | Action |
 |---|---|
@@ -236,10 +238,14 @@ Made for the left hand on the keyboard and the right on the mouse. The single ke
 | **R** | Change the selected box's category |
 | **X** (or Delete) | Delete the selected box |
 | **Shift+V** | Image: Verified ↔ Review |
-| **C** | Image: Review ↔ Unverified |
 | **T** | Mark / unmark the image as a favorite (★) |
 | **F** (or middle click) | Automatic black/white levels for this image; again for the defaults |
 | **Shift+F** | Reset image |
+| **Z** | Zoom out to the whole image |
+| **Shift+Z** | Magnifier on / off |
+| **Shift+X** | Reference lines on / off |
+| **Shift+G** | Section grid: off → grid → grid with codes → off |
+| **Shift+R** | Ruler on / off |
 | **G** | Type a frame number (video) |
 | Home / End | First / last frame (video) |
 | Space + drag | Pan |
@@ -256,5 +262,4 @@ Made for the left hand on the keyboard and the right on the mouse. The single ke
 | Ctrl+F | Find (search box) |
 | Ctrl+U | Change user |
 | Ctrl+Shift+C / Ctrl+Shift+U | Edit categories / Edit users |
-| Ctrl+R | Reference lines |
 | F1 | This guide |

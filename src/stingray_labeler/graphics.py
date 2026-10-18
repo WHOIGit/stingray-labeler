@@ -15,7 +15,7 @@ from typing import Any
 
 try:
     from PySide6.QtCore import QEvent, QObject, QPoint, QPointF, QRectF, QSize, Qt, QRunnable, QThreadPool, QTimer, Signal
-    from PySide6.QtGui import QAction, QColor, QBrush, QFont, QIcon, QImage, QKeySequence, QPainter, QPainterPath, QPalette, QPen, QPixmap
+    from PySide6.QtGui import QAction, QColor, QBrush, QFont, QIcon, QImage, QKeySequence, QPainter, QPainterPath, QPalette, QPen, QPixmap, QRegion
     from PySide6.QtWidgets import (
         QApplication,
         QCheckBox,
@@ -455,11 +455,15 @@ class AnnotationView(QGraphicsView):
     middleClicked = Signal()  # a middle-button click without dragging (a drag pans)
     calibrationModeChanged = Signal(bool)
     contextMenuRequested = Signal(QPoint, QPoint)  # viewport position, global position
+    boxClicked = Signal(object)  # a left click (not a drag) on a box
+    magnifierZoomChanged = Signal(float)  # Shift + wheel while the magnifier is on
 
     def __init__(self, scene: QGraphicsScene, parent=None):
         super().__init__(scene, parent)
         self.draw_mode = False
-        self.reference_lines = True  # cursor-following horizontal and vertical lines while drawing
+        self.reference_lines = False  # cursor-following horizontal and vertical lines, also in the magnifier
+        self.reference_width = 1.0  # their width, in screen pixels
+        self.reference_color = QColor(0, 0, 0)
         self.calibration_mode = False
         self._space_pressed = False
         self._pan_last: QPoint | None = None
@@ -471,17 +475,144 @@ class AnnotationView(QGraphicsView):
         self._crosshair_pos: QPointF | None = None
         self.draw_color = QColor(255, 255, 0)
         self._manual_zoom = False
+        self._click_press: QPoint | None = None  # where a left press started, to tell a click from a drag
+        self.grid_on = False  # section grid lines over the image, to keep track of the parts already checked
+        self.grid_labels = False  # a code (A1, A2, B1, …: column letter, row number) in the middle of each cell
+        self.grid_color = QColor(255, 255, 255)
+        self.grid_width = 1.0  # screen pixels
+        self.grid_label_size = 16  # screen pixels
+        self.grid_cols = 3
+        self.grid_rows = 3
+        self.zoom_fill = 0.33  # share of the view a box fills when zoomed to
+        self.zoom_max = 32.0  # most screen pixels per image pixel zooming to a box gives
+        self._scroll_rect = QRectF()  # the area the view scrolls over: empty = the image only
+        self.magnifier_source = None  # (scene rect) -> (QImage, left, top) of the original pixels, or None
+        self.magnifier_on = False
+        self.magnifier_size = 300  # window side, in screen pixels
+        self.magnifier_zoom = 2.0
+        self.magnifier_round = True
+        self.magnifier_position = "bottom-right"  # the quadrant of the cursor it keeps; top-right, bottom-left, top-left
+        self._magnifier = QLabel(self.viewport())
+        self._magnifier.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+        self._magnifier.hide()
+        self.set_magnifier_options(self.magnifier_size, self.magnifier_zoom, self.magnifier_round)
         self.setRenderHint(QPainter.RenderHint.Antialiasing)
         self.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
         self.setTransformationAnchor(QGraphicsView.ViewportAnchor.AnchorUnderMouse)
         self.setResizeAnchor(QGraphicsView.ViewportAnchor.AnchorViewCenter)
         self.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop)
         self.setDragMode(QGraphicsView.DragMode.NoDrag)
+        self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)  # panned by dragging
+        self.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.setBackgroundBrush(QBrush(QColor(36, 36, 36)))
         self.setMouseTracking(True)
         self.viewport().setMouseTracking(True)
 
     viewChanged = Signal()
+    def zoom_to_rect(self, rect: QRectF) -> None:
+        """Fit a box with context around it: it fills zoom_fill of the view (tiny boxes get at least 40 px of
+        margin), without magnifying beyond zoom_max."""
+        scene_rect = self.scene().sceneRect()
+        if scene_rect.isEmpty():
+            return
+        pad = max(max(rect.width(), rect.height()) * (1 / self.zoom_fill - 1) / 2, 40.0)
+        self.fitInView(rect.adjusted(-pad, -pad, pad, pad).intersected(scene_rect),
+                       Qt.AspectRatioMode.KeepAspectRatio)
+        if abs(self.transform().m11()) > self.zoom_max:
+            self.resetTransform()
+            self.scale(self.zoom_max, self.zoom_max)
+            self.centerOn(rect.center())
+        self._manual_zoom = True
+        self._zoom_changed()
+        self.viewChanged.emit()
+
+    def zoom_out(self) -> None:
+        """Back to the whole image."""
+        self._manual_zoom = False
+        self.resetTransform()
+        self.fit_image()
+        self.viewChanged.emit()
+
+    def set_magnifier(self, enabled: bool) -> None:
+        self.magnifier_on = enabled
+        if not enabled:
+            self._magnifier.hide()
+        self._update_scroll_margin()
+
+    def _update_scroll_margin(self) -> None:
+        """Let the view pan past the image: a whole view of room right and below, so any part of it can be dragged to
+        the view's top-left corner (the ruler's zero) to measure from there. The scene (image) rect itself is
+        unchanged."""
+        image = self.scene().sceneRect()
+        if not image.isEmpty():
+            scale = max(abs(self.transform().m11()), 1e-12)
+            wanted = image.adjusted(0, 0, self.viewport().width() / scale, self.viewport().height() / scale)
+        else:
+            wanted = QRectF()
+        if wanted == self._scroll_rect:
+            return
+        center = self.mapToScene(self.viewport().rect().center())
+        self._scroll_rect = wanted
+        self.setSceneRect(wanted)
+        self.centerOn(center)
+
+    def set_magnifier_options(self, size: int, zoom: float, round_shape: bool, position: str = "bottom-right") -> None:
+        self.magnifier_size, self.magnifier_zoom, self.magnifier_round = size, zoom, round_shape
+        self.magnifier_position = position
+        self._magnifier.setFixedSize(size, size)
+        self._update_scroll_margin()
+        if round_shape:
+            self._magnifier.setMask(QRegion(0, 0, size, size, QRegion.RegionType.Ellipse))
+        else:
+            self._magnifier.clearMask()
+
+    def _update_magnifier(self, view_pos: QPoint) -> None:
+        """Show the part of the scene around the cursor, magnified, in a small window beside it."""
+        if self.scene().sceneRect().isEmpty():
+            return
+        size = self.magnifier_size
+        center = self.mapToScene(view_pos)
+        half = size / 2 / self.magnifier_zoom / max(abs(self.transform().m11()), 1e-12)
+        pixmap = QPixmap(size, size)
+        pixmap.fill(QColor(36, 36, 36))
+        painter = QPainter(pixmap)
+        painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
+        source = QRectF(center.x() - half, center.y() - half, 2 * half, 2 * half)
+        target = QRectF(0, 0, size, size)
+        patch = self.magnifier_source(source) if self.magnifier_source is not None else None
+        if patch is None:
+            self.scene().render(painter, target, source)
+        else:
+            # The original pixels (the displayed image is a smaller preview of large images), then the boxes on top.
+            image, left, top = patch
+            scale = size / source.width()
+            painter.drawImage(QRectF((left - source.left()) * scale, (top - source.top()) * scale,
+                                     image.width() * scale, image.height() * scale), image)
+            pictures = [(item, item.isVisible()) for item in self.scene().items(source)
+                        if isinstance(item, QGraphicsPixmapItem)]
+            for item, _was_visible in pictures:
+                item.hide()
+            self.scene().render(painter, target, source)
+            for item, was_visible in pictures:
+                item.setVisible(was_visible)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        if self.reference_lines:  # the cursor's lines through the center: where it points
+            line_pen = QPen(self.reference_color, self.reference_width)
+            painter.setPen(line_pen)
+            painter.drawLine(QPointF(0, size / 2), QPointF(size, size / 2))
+            painter.drawLine(QPointF(size / 2, 0), QPointF(size / 2, size))
+        painter.setPen(QPen(QColor(255, 255, 255), 3))
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        outline = QRectF(1.5, 1.5, size - 3, size - 3)
+        painter.drawEllipse(outline) if self.magnifier_round else painter.drawRect(outline)
+        painter.end()
+        self._magnifier.setPixmap(pixmap)
+        # A fixed quadrant of the cursor: it never jumps to the other side, it slides along the edge of the view.
+        width, height = self.viewport().width(), self.viewport().height()
+        x = view_pos.x() + 20 if self.magnifier_position.endswith("right") else view_pos.x() - 20 - size
+        y = view_pos.y() + 20 if self.magnifier_position.startswith("bottom") else view_pos.y() - 20 - size
+        self._magnifier.move(min(max(0, x), max(0, width - size)), min(max(0, y), max(0, height - size)))
+        self._magnifier.show()
 
     def contextMenuEvent(self, event) -> None:  # noqa: N802
         # No menu in the middle of drawing, panning or measuring: it would swallow the mouse release.
@@ -504,6 +635,17 @@ class AnnotationView(QGraphicsView):
 
     def set_reference_lines(self, enabled: bool) -> None:
         self.reference_lines = enabled
+        if not enabled and self._crosshair_pos is not None:
+            previous, self._crosshair_pos = self._crosshair_pos, None
+            self.updateScene(self._crosshair_damage_rects(previous))
+        self.viewport().update()
+
+    def set_reference_width(self, width: float) -> None:
+        self.reference_width = width
+        self.viewport().update()
+
+    def set_reference_color(self, color: QColor) -> None:
+        self.reference_color = color
         self.viewport().update()
 
     def set_calibration_mode(self, enabled: bool) -> None:
@@ -549,13 +691,15 @@ class AnnotationView(QGraphicsView):
         self.updateScene(damage)
 
     def _crosshair_damage_rects(self, point: QPointF) -> list[QRectF]:
-        scene_rect = self.scene().sceneRect()
-        if scene_rect.isEmpty():
+        if self.scene().sceneRect().isEmpty():
             return []
+        # The lines run across the whole view, also past the image edge, so the old ones are cleared there too.
+        scene_rect = self.mapToScene(self.viewport().rect()).boundingRect()
         zoom_x = max(abs(self.transform().m11()), 1e-12)
         zoom_y = max(abs(self.transform().m22()), 1e-12)
-        pad_x = 2.0 / zoom_x
-        pad_y = 2.0 / zoom_y
+        margin = self.reference_width / 2 + 1.5
+        pad_x = margin / zoom_x
+        pad_y = margin / zoom_y
         return [
             QRectF(scene_rect.left(), point.y() - pad_y,
                    scene_rect.width(), 2 * pad_y),
@@ -563,10 +707,72 @@ class AnnotationView(QGraphicsView):
                    2 * pad_x, scene_rect.height()),
         ]
 
-    def drawForeground(self, painter: QPainter, rect: QRectF) -> None:  # noqa: N802
-        if not self.draw_mode or not self.reference_lines or self._crosshair_pos is None:
+    def set_grid(self, enabled: bool) -> None:
+        self.grid_on = enabled
+        self.viewport().update()
+
+    def set_grid_labels(self, enabled: bool) -> None:
+        self.grid_labels = enabled
+        self.viewport().update()
+
+    def set_grid_options(self, cols: int, rows: int) -> None:
+        self.grid_cols, self.grid_rows = cols, rows
+        self.viewport().update()
+
+    def set_grid_style(self, color: QColor, width: float, label_size: int) -> None:
+        self.grid_color, self.grid_width, self.grid_label_size = color, width, label_size
+        self.viewport().update()
+
+    def _draw_grid(self, painter: QPainter) -> None:
+        scene_rect = self.scene().sceneRect()
+        if scene_rect.isEmpty():
             return
-        pen = QPen(QColor(0, 0, 0), 1.5)
+        painter.save()
+        line_color = QColor(self.grid_color)
+        line_color.setAlpha(200)
+        for color, width in ((QColor(0, 0, 0, 110), self.grid_width + 2), (line_color, self.grid_width)):
+            pen = QPen(color, width)  # a dark edge under the line keeps it readable on any image
+            pen.setCosmetic(True)
+            painter.setPen(pen)
+            for index in range(1, self.grid_cols):
+                x = scene_rect.left() + scene_rect.width() * index / self.grid_cols
+                painter.drawLine(QPointF(x, scene_rect.top()), QPointF(x, scene_rect.bottom()))
+            for index in range(1, self.grid_rows):
+                y = scene_rect.top() + scene_rect.height() * index / self.grid_rows
+                painter.drawLine(QPointF(scene_rect.left(), y), QPointF(scene_rect.right(), y))
+        if self.grid_labels:
+            self._draw_grid_labels(painter, scene_rect)
+        painter.restore()
+
+    def _draw_grid_labels(self, painter: QPainter, scene_rect: QRectF) -> None:
+        """Each cell's code in the middle of the cell, in screen pixels at any zoom."""
+        painter.resetTransform()
+        font = QFont(painter.font())
+        font.setBold(True)
+        font.setPixelSize(self.grid_label_size)
+        painter.setFont(font)
+        viewport = self.viewport().rect()
+        cell_w, cell_h = scene_rect.width() / self.grid_cols, scene_rect.height() / self.grid_rows
+        size = self.grid_label_size
+        for col in range(self.grid_cols):
+            for row in range(self.grid_rows):
+                middle = self.mapFromScene(QPointF(scene_rect.left() + (col + 0.5) * cell_w,
+                                                   scene_rect.top() + (row + 0.5) * cell_h))
+                if not viewport.contains(middle):
+                    continue
+                text_rect = QRectF(middle.x() - 3 * size, middle.y() - size, 6 * size, 2 * size)
+                code = f"{chr(ord('A') + col)}{row + 1}"
+                painter.setPen(QColor(0, 0, 0))
+                painter.drawText(text_rect.translated(1, 1), Qt.AlignmentFlag.AlignCenter, code)
+                painter.setPen(self.grid_color)
+                painter.drawText(text_rect, Qt.AlignmentFlag.AlignCenter, code)
+
+    def drawForeground(self, painter: QPainter, rect: QRectF) -> None:  # noqa: N802
+        if self.grid_on:
+            self._draw_grid(painter)
+        if not self.reference_lines or self._crosshair_pos is None:
+            return
+        pen = QPen(self.reference_color, self.reference_width)
         pen.setCosmetic(True)
         painter.save()
         painter.setPen(pen)
@@ -597,6 +803,7 @@ class AnnotationView(QGraphicsView):
         super().keyReleaseEvent(event)
 
     def mousePressEvent(self, event) -> None:  # noqa: N802
+        self._click_press = event.position().toPoint() if event.button() == Qt.MouseButton.LeftButton else None
         if self.calibration_mode and event.button() == Qt.MouseButton.LeftButton:
             self._calibration_start = self.mapToScene(event.position().toPoint())
             pen = QPen(QColor(0, 255, 255), BoxItem.OUTLINE_PX, Qt.PenStyle.DashLine)
@@ -642,10 +849,15 @@ class AnnotationView(QGraphicsView):
             current = event.position().toPoint()
             delta = current - self._pan_last
             self._pan_last = current
+            self._magnifier.hide()
             self.horizontalScrollBar().setValue(self.horizontalScrollBar().value() - delta.x())
             self.verticalScrollBar().setValue(self.verticalScrollBar().value() - delta.y())
+            if self.reference_lines:
+                self._update_crosshair(self.mapToScene(current))  # the lines stay on the cursor while panning
             event.accept()
             return
+        if self.magnifier_on:
+            self._update_magnifier(event.position().toPoint())
         current_scene = self.mapToScene(event.position().toPoint())
         if self._calibration_start is not None and self._calibration_line is not None:
             self._calibration_line.setLine(
@@ -654,7 +866,7 @@ class AnnotationView(QGraphicsView):
             )
             event.accept()
             return
-        if self.draw_mode:
+        if self.reference_lines:
             self._update_crosshair(current_scene)
         if self._draw_start is not None and self._rubber_band is not None:
             preview = QRectF(self._draw_start, current_scene).normalized()
@@ -696,14 +908,30 @@ class AnnotationView(QGraphicsView):
                 self.rectangleCreated.emit(rect)
             event.accept()
             return
+        press, self._click_press = self._click_press, None
         super().mouseReleaseEvent(event)
+        if (event.button() == Qt.MouseButton.LeftButton and press is not None and not self.draw_mode
+                and (event.position().toPoint() - press).manhattanLength() <= QApplication.startDragDistance()):
+            box = self.box_at(event.position().toPoint())
+            if box is not None:
+                self.boxClicked.emit(box)
 
     def leaveEvent(self, event) -> None:  # noqa: N802
+        self._magnifier.hide()
         if not self.draw_mode:
             self.clear_drawing_guides()
         super().leaveEvent(event)
 
     def wheelEvent(self, event) -> None:  # noqa: N802
+        delta = event.angleDelta().y() or event.angleDelta().x()  # Shift may turn the wheel sideways
+        if not event.modifiers() & Qt.KeyboardModifier.ShiftModifier:
+            # Scroll: the magnifier's zoom (nothing while it is off). Shift + scroll: the image's zoom.
+            if self.magnifier_on:
+                self.magnifier_zoom = min(16.0, max(2.0, self.magnifier_zoom * 1.15 ** (delta / 120)))
+                self._update_magnifier(event.position().toPoint())
+                self.magnifierZoomChanged.emit(self.magnifier_zoom)
+            event.accept()
+            return
         rect = self.scene().sceneRect()
         if rect.isEmpty():
             event.ignore()
@@ -712,7 +940,7 @@ class AnnotationView(QGraphicsView):
         current_scale = abs(self.transform().m11())
         if current_scale <= 0:
             return
-        factor = 1.15 ** (event.angleDelta().y() / 120)
+        factor = 1.15 ** (delta / 120)
         factor = max(fit_scale / current_scale, factor)
         self.scale(factor, factor)
         self._manual_zoom = True
@@ -725,15 +953,21 @@ class AnnotationView(QGraphicsView):
         for item in self.scene().items():
             if isinstance(item, BoxItem):
                 item.update_handles()
+        self._update_scroll_margin()
 
     def fit_image(self) -> None:
         if not self._manual_zoom and not self.scene().sceneRect().isEmpty():
             self.fitInView(self.scene().sceneRect(), Qt.AspectRatioMode.KeepAspectRatio)
             self._zoom_changed()
+            # The image starts at the view's top-left corner, the ruler's zero.
+            corner = self.mapFromScene(self.scene().sceneRect().topLeft())
+            self.horizontalScrollBar().setValue(self.horizontalScrollBar().value() + corner.x())
+            self.verticalScrollBar().setValue(self.verticalScrollBar().value() + corner.y())
 
     def resizeEvent(self, event) -> None:  # noqa: N802
         super().resizeEvent(event)
         self.fit_image()
+        self._update_scroll_margin()
         self.viewChanged.emit()
 
 

@@ -7,11 +7,11 @@ from pathlib import Path
 from typing import Any
 
 try:
-    from PySide6.QtCore import QRectF, Qt, QThreadPool, QTimer
-    from PySide6.QtGui import QAction, QIcon, QKeySequence, QPalette
+    from PySide6.QtCore import QMarginsF, QRectF, QSettings, Qt, QThreadPool, QTimer
+    from PySide6.QtGui import QAction, QIcon, QKeySequence, QPageLayout, QPageSize, QPalette, QPdfWriter
     from PySide6.QtWidgets import (
         QApplication, QButtonGroup, QCheckBox, QComboBox, QDoubleSpinBox, QDialog, QDialogButtonBox,
-        QGraphicsPixmapItem, QGraphicsRectItem, QGraphicsScene, QGridLayout, QHBoxLayout, QLabel, QLineEdit,
+        QFileDialog, QGraphicsPixmapItem, QGraphicsRectItem, QGraphicsScene, QGridLayout, QHBoxLayout, QLabel, QLineEdit,
         QListWidget, QListWidgetItem, QMenu, QMainWindow, QMessageBox, QPushButton, QProgressDialog, QRadioButton,
         QSlider, QSpinBox, QSplitter, QTextBrowser, QToolButton, QVBoxLayout, QWidget, QWidgetAction,
     )
@@ -528,12 +528,11 @@ class ImageAnnotator(
         self.pixel_resolution = QDoubleSpinBox()
         self.pixel_resolution.setRange(0.0, 100000)
         self.pixel_resolution.setDecimals(3)
-        self.pixel_resolution.setSpecialValueText("Not calibrated")  # shown at 0
         self.pixel_resolution.setValue(0.0)
         self.pixel_resolution.setSuffix(" µm/px")
         scale_layout.addWidget(self.pixel_resolution)
         self.pixel_resolution.setToolTip(
-            "Physical distance represented by each source-image pixel. Not calibrated (0): the ruler counts "
+            "Physical distance represented by each source-image pixel. 0 means not calibrated: the ruler counts "
             "pixels and no scale bar is drawn. Type a value or use Calibrate from line."
         )
         self.calibrate_scale_button = QPushButton("Calibrate from line…")
@@ -598,17 +597,52 @@ class ImageAnnotator(
         display_menu = self.menuBar().addMenu("&View")
         display_menu.addMenu(self.levels_menu)
         display_menu.addMenu(self.scale_menu)
-        display_menu.addSeparator()
         self.reference_lines_action = QAction("Reference Lines", self)
         self.reference_lines_action.setCheckable(True)
-        self.reference_lines_action.setChecked(True)
-        self.reference_lines_action.setToolTip("Horizontal and vertical lines through the cursor while drawing a box")
+        self.reference_lines_action.setToolTip(
+            "Horizontal and vertical lines through the cursor, also at the center of the magnifier")
         self.reference_lines_action.toggled.connect(self.view.set_reference_lines)
-        display_menu.addAction(self.reference_lines_action)
-        self.selection_color_action = QAction("Selection Color…", self)
+        self.auto_zoom_action = QAction("Auto-Zoom to Selected Box", self)
+        self.auto_zoom_action.setCheckable(True)
+        self.auto_zoom_action.setChecked(True)
+        self.auto_zoom_action.setToolTip("Zoom to a box when it is clicked, chosen in the box list or stepped to by key")
+        self.zoom_out_action = QAction("Zoom Out to Whole Image", self)
+        self.zoom_out_action.triggered.connect(self.view.zoom_out)
+        self.magnifier_action = QAction("Magnifier", self)
+        self.magnifier_action.setCheckable(True)
+        self.magnifier_action.setToolTip("A small window showing the area around the cursor, magnified")
+        self.magnifier_action.toggled.connect(self.view.set_magnifier)
+        self.grid_action = QAction("Section Grid", self)
+        self.grid_action.setCheckable(True)
+        self.grid_action.setToolTip("Grid lines over the image, to keep track of which part you have checked")
+        self.grid_action.toggled.connect(self.view.set_grid)
+        self.grid_labels_action = QAction("Section Grid Codes", self)
+        self.grid_labels_action.setCheckable(True)
+        self.grid_labels_action.setEnabled(False)
+        self.grid_labels_action.setToolTip("Name each grid cell: A1, A2, B1, B2, … (column letter, row number)")
+        self.grid_labels_action.toggled.connect(self.view.set_grid_labels)
+        self.grid_action.toggled.connect(self.grid_labels_action.setEnabled)
+        for name, text, handler in (
+            ("auto_zoom_settings_action", "Auto-Zoom Settings…", self._edit_auto_zoom),
+            ("magnifier_settings_action", "Magnifier Settings…", self._edit_magnifier),
+            ("grid_settings_action", "Section Grid Settings…", self._edit_grid),
+            ("reference_settings_action", "Reference Line Settings…", self._edit_reference_lines),
+            ("selection_color_action", "Selection Color…", self._choose_selection_color),
+        ):
+            action = QAction(text, self)
+            action.triggered.connect(handler)
+            setattr(self, name, action)
         self.selection_color_action.setToolTip("Outline color of the selected box")
-        self.selection_color_action.triggered.connect(self._choose_selection_color)
-        display_menu.addAction(self.selection_color_action)
+        for group in (
+            (self.auto_zoom_action, self.auto_zoom_settings_action, self.zoom_out_action),
+            (self.magnifier_action, self.magnifier_settings_action),
+            (self.grid_action, self.grid_labels_action, self.grid_settings_action),
+            (self.reference_lines_action, self.reference_settings_action),
+            (self.selection_color_action,),
+        ):
+            display_menu.addSeparator()
+            for action in group:
+                display_menu.addAction(action)
 
         self.adjustment_timer = QTimer(self)
         self.adjustment_timer.setSingleShot(True)
@@ -806,6 +840,11 @@ class ImageAnnotator(
         self.annotation_list.customContextMenuRequested.connect(self._annotation_list_menu)
         self.annotation_list.itemDoubleClicked.connect(self._annotation_double_clicked)
         self.view.contextMenuRequested.connect(self._view_menu)
+        self.view.boxClicked.connect(self._show_box)
+        self.view.magnifier_source = self._magnifier_pixels
+        self.view.magnifierZoomChanged.connect(
+            lambda zoom: QSettings("StingrayLabeler", "StingrayLabeler").setValue("magnifier_zoom", zoom))
+        self._load_zoom_options()
         self.edit_status.toggled.connect(self._status_changed)
         self.edit_labels_action.triggered.connect(self._edit_labels)
         self.import_classes_action.triggered.connect(self._import_classes)
@@ -929,7 +968,6 @@ class ImageAnnotator(
             (self.edit_labels_action, ["Ctrl+Shift+C"]),
             (self.change_annotator_action, ["Ctrl+U"]),
             (self.edit_annotators_action, ["Ctrl+Shift+U"]),
-            (self.reference_lines_action, ["Ctrl+R"]),
         ):
             action.setShortcuts([QKeySequence(key) for key in keys])
         self._show_shortcut_keys()
@@ -952,6 +990,20 @@ class ImageAnnotator(
             layout.addWidget(browser)
             buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Close, parent=dialog)
             buttons.rejected.connect(dialog.close)
+
+            def save_pdf() -> None:
+                # A PDF can be printed from any PDF viewer, with the page range and printer of your choice.
+                path, _filter = QFileDialog.getSaveFileName(
+                    dialog, "Save the user guide as PDF", "Stingray Labeler User Guide.pdf", "PDF (*.pdf)")
+                if not path:
+                    return
+                writer = QPdfWriter(path)
+                writer.setPageSize(QPageSize(QPageSize.PageSizeId.Letter))
+                writer.setPageMargins(QMarginsF(15, 15, 15, 15), QPageLayout.Unit.Millimeter)
+                browser.document().clone().print_(writer)
+                del writer  # finishes the file
+
+            buttons.addButton("Save as PDF…", QDialogButtonBox.ButtonRole.ActionRole).clicked.connect(save_pdf)
             layout.addWidget(buttons)
             dialog.resize(760, 820)
             self._user_guide = dialog

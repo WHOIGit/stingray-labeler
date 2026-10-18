@@ -32,10 +32,14 @@ SHORTCUTS = (
     ("change_category", "Change the selected box's category", "R"),
     ("delete_box", "Delete the selected box", "X"),
     ("image_verified", "Image: Verified ↔ Review", "Shift+V"),
-    ("image_review", "Image: Review ↔ Unverified", "C"),
     ("favorite", "Mark / unmark the image as a favorite", "T"),
     ("auto_levels", "Automatic black/white levels; again for the defaults", "F"),
     ("reset_image", "Reset image settings", "Shift+F"),
+    ("zoom_out", "Zoom out to the whole image", "Z"),
+    ("magnifier", "Magnifier on / off", "Shift+Z"),
+    ("reference_lines", "Reference lines on / off", "Shift+X"),
+    ("grid", "Section grid: off → grid → grid with codes → off", "Shift+G"),
+    ("ruler", "Ruler on / off", "Shift+R"),
     ("go_to_frame", "Type a frame number (video)", "G"),
 )
 FIXED_KEYS = ("Left", "Right", "Up", "Down", "Home", "End", "Del", "Esc", "Return", "Enter", "Space", "Tab")
@@ -91,10 +95,15 @@ class ShortcutsMixin:
             tip("Estimate black and white points from this image only when requested; press again to go back "
                 "to the default levels", "auto_levels"))
         self.reset_image_action.setText(menu_text("Reset Image", "reset_image"))
+        self.zoom_out_action.setText(menu_text("Zoom Out to Whole Image", "zoom_out"))
+        self.magnifier_action.setText(menu_text("Magnifier", "magnifier"))
+        self.grid_action.setText(menu_text("Section Grid", "grid"))
+        self.reference_lines_action.setText(menu_text("Reference Lines", "reference_lines"))
+        self.show_ruler.setToolTip(tip("Show the rulers", "ruler"))
         self.state_buttons["unverified"].setToolTip(
             "Not reviewed. Saved when it holds boxes or other work; an empty one is left out.")
         self.state_buttons["review"].setToolTip(
-            tip("Worth another look", "image_review") + ". Set automatically on the first edit of an unverified image.")
+            "Worth another look. Set automatically on the first edit of an unverified image.")
         self.state_buttons["verified"].setToolTip(
             tip("Confident in the boxes", "image_verified") + ". Needs every box verified, or a background mark.")
         self.draw_button.setToolTip(tip("Draw a box", "draw") + "; press Esc to cancel")
@@ -226,6 +235,27 @@ class ShortcutsMixin:
                 if shortcut == "reset_image":
                     self._reset_image_view()
                     return True
+                if shortcut == "zoom_out":
+                    self.view.zoom_out()
+                    return True
+                if shortcut == "grid":
+                    if not self.grid_action.isChecked():
+                        self.grid_action.setChecked(True)
+                    elif not self.grid_labels_action.isChecked():
+                        self.grid_labels_action.setChecked(True)
+                    else:
+                        self.grid_labels_action.setChecked(False)
+                        self.grid_action.setChecked(False)
+                    return True
+                if shortcut == "ruler":
+                    self.show_ruler.toggle()
+                    return True
+                if shortcut == "magnifier":
+                    self.magnifier_action.toggle()
+                    return True
+                if shortcut == "reference_lines":
+                    self.reference_lines_action.toggle()
+                    return True
                 if shortcut == "image_verified" and has_image:
                     verified = self._frame_state(self.current_image_id) == "verified"
                     self._set_frame_state("review" if verified else "verified")
@@ -238,10 +268,6 @@ class ShortcutsMixin:
                     return True
                 if shortcut == "change_category" and self.change_category_action.isEnabled():
                     self._change_category()
-                    return True
-                if shortcut == "image_review" and has_image:
-                    review = self._frame_state(self.current_image_id) == "review"
-                    self._set_frame_state("unverified" if review else "review")
                     return True
                 if shortcut == "delete_box" and self._selected_item() is not None:
                     self._delete_selected()

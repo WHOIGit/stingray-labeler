@@ -9,11 +9,11 @@ import math
 import threading
 from typing import Any
 
-from PySide6.QtCore import QRectF, Qt
-from PySide6.QtGui import QImage, QPixmap
+from PySide6.QtCore import QRectF, QSettings, Qt
+from PySide6.QtGui import QColor, QImage, QPixmap
 from PySide6.QtWidgets import (
     QComboBox, QColorDialog, QDoubleSpinBox, QDialog, QDialogButtonBox, QFormLayout, QGraphicsPixmapItem,
-    QLabel, QMessageBox,
+    QLabel, QMessageBox, QPushButton, QSpinBox,
 )
 from PIL import Image
 
@@ -21,7 +21,7 @@ from .avi import AviReader
 from .graphics import BoxItem, ScaleBarItem
 from .image_processing import (
     Adjustments, AutoLevelsWorker, DetailWorker, ImageLoadWorker, LoadedImage, PreviewAdjustmentWorker,
-    apply_image_adjustments, auto_levels,
+    apply_image_adjustments, auto_levels, to_qimage,
 )
 
 
@@ -396,18 +396,224 @@ class ImageViewMixin:
             self._adjust_cancel.set()
             self._adjust_cancel = None
 
-    def _choose_selection_color(self) -> None:
-        color = QColorDialog.getColor(
-            BoxItem.selection_color, self, "Selected box outline color"
+    def _magnifier_pixels(self, rect: QRectF):
+        """The original pixels (adjusted like the display) under a scene rectangle, for the magnifier; None where
+        the displayed preview is already the full image or the area is too wide to be worth cropping."""
+        loaded = self._loaded
+        if loaded is None or loaded.preview_scale <= 1.0:
+            return None
+        box = (
+            max(0, math.floor(rect.left())), max(0, math.floor(rect.top())),
+            min(loaded.full.width, math.ceil(rect.right())), min(loaded.full.height, math.ceil(rect.bottom())),
         )
-        if not color.isValid():
+        width, height = box[2] - box[0], box[3] - box[1]
+        if width <= 0 or height <= 0 or width * height > 4_000_000:
+            return None
+        patch = apply_image_adjustments(loaded.full.crop(box), self._current_adjustments(), loaded.preview_histogram)
+        return to_qimage(patch), box[0], box[1]
+
+    def _load_zoom_options(self) -> None:
+        """Auto-zoom and magnifier settings, kept on this PC (View → Auto-Zoom Settings… / Magnifier Settings…)."""
+        settings = QSettings("StingrayLabeler", "StingrayLabeler")
+
+        def value(key: str, default, kind):
+            try:
+                return kind(settings.value(key, default))
+            except (TypeError, ValueError):
+                return default
+
+        self.view.zoom_fill = min(1.0, max(0.1, value("zoom_fill", 0.33, float)))
+        self.view.zoom_max = min(64.0, max(1.0, value("zoom_max", 32.0, float)))
+        self.view.set_reference_width(min(4.0, max(0.5, value("reference_width", 1.0, float))))
+        color = QColor(str(settings.value("reference_color", "#000000")))
+        self.view.set_reference_color(color if color.isValid() else QColor(0, 0, 0))
+        self.view.set_grid_options(min(20, max(1, value("grid_cols", 3, int))), min(20, max(1, value("grid_rows", 3, int))))
+        self.view.set_magnifier_options(
+            min(400, max(80, value("magnifier_size", 300, int))),
+            min(16.0, max(2.0, value("magnifier_zoom", 2.0, float))),
+            str(settings.value("magnifier_shape", "round")) != "square",
+            position if (position := str(settings.value("magnifier_position", "bottom-right"))) in (
+                "top-right", "bottom-right", "bottom-left", "top-left") else "bottom-right",
+        )
+        grid_color = QColor(str(settings.value("grid_color", "#ffffff")))
+        self.view.set_grid_style(
+            grid_color if grid_color.isValid() else QColor(255, 255, 255),
+            min(4.0, max(0.5, value("grid_width", 1.0, float))),
+            min(48, max(8, value("grid_label_size", 16, int))),
+        )
+        selection_color = QColor(str(settings.value("selection_color", "#ffff00")))
+        if selection_color.isValid():
+            BoxItem.selection_color = selection_color
+            self.view.draw_color = selection_color
+        # The on/off toggles are remembered too.
+        for action, key, default in (
+            (self.auto_zoom_action, "auto_zoom", True), (self.magnifier_action, "magnifier_on", False),
+            (self.grid_action, "grid_on", False), (self.grid_labels_action, "grid_codes", False),
+            (self.reference_lines_action, "reference_lines", False), (self.show_ruler, "show_ruler", False),
+        ):
+            action.setChecked(str(settings.value(key, default)).lower() in ("true", "1"))
+            action.toggled.connect(
+                lambda checked, key=key: QSettings("StingrayLabeler", "StingrayLabeler").setValue(key, checked))
+
+    # ---------- settings dialogs: one per feature, applied with Save and kept on this PC for every project ----------
+
+    def _settings_dialog(self, title: str) -> tuple[QDialog, QFormLayout]:
+        dialog = QDialog(self)
+        dialog.setWindowTitle(title)
+        return dialog, QFormLayout(dialog)
+
+    def _ask_settings(self, dialog: QDialog, form: QFormLayout) -> bool:
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Cancel)
+        buttons.accepted.connect(dialog.accept)
+        buttons.rejected.connect(dialog.reject)
+        form.addRow(buttons)
+        return dialog.exec() == QDialog.DialogCode.Accepted
+
+    @staticmethod
+    def _width_spin(value: float) -> QDoubleSpinBox:
+        spin = QDoubleSpinBox()
+        spin.setRange(0.5, 4.0)
+        spin.setDecimals(1)
+        spin.setSingleStep(0.5)
+        spin.setSuffix(" px")
+        spin.setValue(value)
+        return spin
+
+    @staticmethod
+    def _color_row(dialog: QDialog, form: QFormLayout, label: str, initial: QColor, title: str) -> list:
+        """A color button; the chosen color is the one item of the returned list."""
+        chosen = [QColor(initial)]
+        button = QPushButton("Change…")
+
+        def show() -> None:
+            button.setStyleSheet(f"border-left: 28px solid {chosen[0].name()};")
+
+        def pick() -> None:
+            color = QColorDialog.getColor(chosen[0], dialog, title)
+            if color.isValid():
+                chosen[0] = color
+                show()
+
+        show()
+        button.clicked.connect(pick)
+        form.addRow(label, button)
+        return chosen
+
+    @staticmethod
+    def _remember(**values) -> None:
+        settings = QSettings("StingrayLabeler", "StingrayLabeler")
+        for key, value in values.items():
+            settings.setValue(key, value)
+
+    def _edit_reference_lines(self) -> None:
+        dialog, form = self._settings_dialog("Reference Line Settings")
+        width = self._width_spin(self.view.reference_width)
+        form.addRow("Line width", width)
+        color = self._color_row(dialog, form, "Line color", self.view.reference_color, "Reference line color")
+        if not self._ask_settings(dialog, form):
             return
-        BoxItem.selection_color = color
-        self.view.draw_color = color
+        self.view.set_reference_width(width.value())
+        self.view.set_reference_color(color[0])
+        self._remember(reference_width=width.value(), reference_color=color[0].name())
+
+    def _edit_magnifier(self) -> None:
+        dialog, form = self._settings_dialog("Magnifier Settings")
+        size = QSpinBox()
+        size.setRange(80, 400)
+        size.setSuffix(" px")
+        size.setValue(self.view.magnifier_size)
+        size.setToolTip("Side of the magnifier window; a larger window covers more of the image around the cursor")
+        form.addRow("Window size", size)
+        zoom = QDoubleSpinBox()
+        zoom.setRange(2.0, 16.0)
+        zoom.setDecimals(1)
+        zoom.setSingleStep(0.5)
+        zoom.setSuffix(" ×")
+        zoom.setValue(self.view.magnifier_zoom)
+        zoom.setToolTip("Magnification on top of the current view zoom (the mouse wheel changes it too)")
+        form.addRow("Zoom", zoom)
+        shape = QComboBox()
+        shape.addItems(["Round", "Square"])
+        shape.setCurrentIndex(0 if self.view.magnifier_round else 1)
+        form.addRow("Shape", shape)
+        positions = (("Bottom right of the cursor", "bottom-right"), ("Top right of the cursor", "top-right"),
+                     ("Bottom left of the cursor", "bottom-left"), ("Top left of the cursor", "top-left"))
+        position = QComboBox()
+        position.addItems([label for label, _key in positions])
+        position.setCurrentIndex(next((i for i, (_label, key) in enumerate(positions)
+                                       if key == self.view.magnifier_position), 0))
+        position.setToolTip("Where the window stays beside the cursor; at the edge of the view it slides, "
+                            "it never jumps to the other side")
+        form.addRow("Position", position)
+        if not self._ask_settings(dialog, form):
+            return
+        position_key = positions[position.currentIndex()][1]
+        self.view.set_magnifier_options(size.value(), zoom.value(), shape.currentIndex() == 0, position_key)
+        self._remember(magnifier_size=size.value(), magnifier_zoom=zoom.value(),
+                       magnifier_shape="round" if shape.currentIndex() == 0 else "square",
+                       magnifier_position=position_key)
+
+    def _edit_grid(self) -> None:
+        dialog, form = self._settings_dialog("Section Grid Settings")
+        cols = QSpinBox()
+        cols.setRange(1, 20)
+        cols.setValue(self.view.grid_cols)
+        form.addRow("Columns", cols)
+        rows = QSpinBox()
+        rows.setRange(1, 20)
+        rows.setValue(self.view.grid_rows)
+        form.addRow("Rows", rows)
+        width = self._width_spin(self.view.grid_width)
+        form.addRow("Line width", width)
+        color = self._color_row(dialog, form, "Line and code color", self.view.grid_color, "Section grid color")
+        label_size = QSpinBox()
+        label_size.setRange(8, 48)
+        label_size.setSuffix(" px")
+        label_size.setValue(self.view.grid_label_size)
+        label_size.setToolTip("Size of the cell codes (A1, A2, …) shown in the middle of each cell")
+        form.addRow("Code size", label_size)
+        if not self._ask_settings(dialog, form):
+            return
+        self.view.set_grid_options(cols.value(), rows.value())
+        self.view.set_grid_style(color[0], width.value(), label_size.value())
+        self._remember(grid_cols=cols.value(), grid_rows=rows.value(), grid_width=width.value(),
+                       grid_color=color[0].name(), grid_label_size=label_size.value())
+
+    def _edit_auto_zoom(self) -> None:
+        dialog, form = self._settings_dialog("Auto-Zoom Settings")
+        fill = QSpinBox()
+        fill.setRange(10, 100)
+        fill.setSuffix(" %")
+        fill.setValue(round(self.view.zoom_fill * 100))
+        fill.setToolTip("How much of the view the box fills; the rest is the context around it")
+        form.addRow("Box fills", fill)
+        limit = QSpinBox()
+        limit.setRange(1, 64)
+        limit.setSuffix(" ×")
+        limit.setValue(round(self.view.zoom_max))
+        limit.setToolTip("Zooming to a very small box stops at this many screen pixels per image pixel")
+        form.addRow("Maximum zoom", limit)
+        if not self._ask_settings(dialog, form):
+            return
+        self.view.zoom_fill = fill.value() / 100
+        self.view.zoom_max = float(limit.value())
+        self._remember(zoom_fill=self.view.zoom_fill, zoom_max=self.view.zoom_max)
+        item = self._selected_item()
+        if item is not None and self.auto_zoom_action.isChecked():
+            self.view.zoom_to_rect(item.sceneBoundingRect())  # show what the new settings do
+
+    def _choose_selection_color(self) -> None:
+        dialog, form = self._settings_dialog("Selected Box Color")
+        color = self._color_row(dialog, form, "Outline color", BoxItem.selection_color, "Selected box outline color")
+        if not self._ask_settings(dialog, form):
+            return
+        BoxItem.selection_color = color[0]
+        self.view.draw_color = color[0]
         for item in self.scene.items():
             if isinstance(item, BoxItem):
                 item.update()
         self.view.viewport().update()
+        self._remember(selection_color=color[0].name())
 
     def _reset_image_view(self) -> None:
         self.brightness_slider.setValue(100)
@@ -421,6 +627,4 @@ class ImageViewMixin:
         self.view._manual_zoom = False
         self.view.resetTransform()
         self.view.fit_image()
-        self.view.horizontalScrollBar().setValue(0)
-        self.view.verticalScrollBar().setValue(0)
         self._update_rulers()
