@@ -16,7 +16,9 @@ from pathlib import Path
 
 from PIL import Image
 
-GREY_PALETTE = bytes(value for value in range(256) for _channel in range(3))
+# Raw (uncompressed) 8-bit gray tags, as written by OpenCV/FFmpeg: unpadded rows, no palette.
+RAW_GRAY_FOURCCS = {struct.unpack("<I", tag)[0] for tag in (b"Y800", b"Y8  ", b"GREY")}
+GREY_PALETTE =bytes(value for value in range(256) for _channel in range(3))
 
 
 class VideoFormatError(ValueError):
@@ -36,9 +38,12 @@ class AviInfo:
     stride: int  # distance from one frame's pixel data to the next
     frame_count: int
     fps: float
+    padded: bool = True  # BI_RGB rows are padded to 4 bytes; raw gray (Y800) rows are not
 
     @property
     def row_bytes(self) -> int:
+        if not self.padded:
+            return self.width * self.bit_count // 8
         return (self.width * self.bit_count + 31) // 32 * 4
 
     def frame_name(self, index: int) -> str:
@@ -113,16 +118,17 @@ def _read_avi_info(path: Path) -> AviInfo:
         _bi_size, width, height, _planes, bit_count, compression, _image_size = struct.unpack_from(
             "<IiiHHII", bitmap
         )
-        if compression != 0 or bit_count not in (8, 24):
+        raw_gray = compression in RAW_GRAY_FOURCCS and bit_count == 8
+        if not raw_gray and (compression != 0 or bit_count not in (8, 24)):
             raise VideoFormatError(
                 "Only uncompressed 8-bit or 24-bit AVI video is supported "
                 f"(this file: {bit_count}-bit, compression {_fourcc(compression)})"
             )
         if width <= 0 or height == 0:
             raise VideoFormatError("Invalid frame size in the AVI header")
-        bottom_up = height > 0
+        bottom_up = height > 0 and not raw_gray  # raw gray video is stored top-down
         height = abs(height)
-        row_bytes = (width * bit_count + 31) // 32 * 4
+        row_bytes = width if raw_gray else (width * bit_count + 31) // 32 * 4
         frame_bytes = row_bytes * height
 
         # Frame 0 is the first video chunk with pixels; empty chunks before it are not frames.
@@ -170,7 +176,7 @@ def _read_avi_info(path: Path) -> AviInfo:
             rgb_palette = None
     return AviInfo(
         Path(path), width, height, bit_count, bottom_up, rgb_palette,
-        first_frame, frame_bytes, stride, frame_count, fps,
+        first_frame, frame_bytes, stride, frame_count, fps, padded=not raw_gray,
     )
 
 
