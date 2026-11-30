@@ -1,14 +1,18 @@
 """Direct frame access for uncompressed AVI video.
 
-Every frame of an uncompressed AVI has the same size, so frame N is one seek to
-``first_frame + N * stride`` and one read; nothing else in the file is decoded.
-Frame N is the Nth non-empty video chunk counting from 0, which is the order
-OpenCV reads frames in (it skips the empty chunk some recorders write first).
+Every frame of an uncompressed AVI has the same size, but frames are not assumed to
+be evenly spaced: opening a video walks its chunks once (reading only chunk headers,
+never pixels) and records where each frame's pixels start. Index chunks, new RIFF
+segments (files over ~1 GiB) and damaged stretches between frames are skipped.
+Frame N is the Nth valid video chunk counting from 0, which is the order OpenCV
+reads frames in (it skips the empty chunk some recorders write first, and resyncs
+past damaged data), so frame numbers match the prediction labels.
 """
 
 from __future__ import annotations
 
 import os
+import re
 import struct
 import threading
 from dataclasses import dataclass
@@ -18,7 +22,7 @@ from PIL import Image
 
 # Raw (uncompressed) 8-bit gray tags, as written by OpenCV/FFmpeg: unpadded rows, no palette.
 RAW_GRAY_FOURCCS = {struct.unpack("<I", tag)[0] for tag in (b"Y800", b"Y8  ", b"GREY")}
-GREY_PALETTE =bytes(value for value in range(256) for _channel in range(3))
+GREY_PALETTE = bytes(value for value in range(256) for _channel in range(3))
 
 
 class VideoFormatError(ValueError):
@@ -35,10 +39,10 @@ class AviInfo:
     palette: bytes | None  # RGB triples for 8-bit video; None when it is plain greyscale
     first_frame: int  # file offset of frame 0's pixel data
     frame_bytes: int
-    stride: int  # distance from one frame's pixel data to the next
     frame_count: int
     fps: float
     padded: bool = True  # BI_RGB rows are padded to 4 bytes; raw gray (Y800) rows are not
+    offsets: tuple[int, ...] = ()  # file offset of each frame's pixel data, found by walking the chunks
 
     @property
     def row_bytes(self) -> int:
@@ -154,10 +158,9 @@ def _read_avi_info(path: Path) -> AviInfo:
             offset += 8 + size + (size & 1)
         if first_frame is None:
             raise VideoFormatError("No video frames found")
+        offsets = _locate_frames(stream, first_frame, frame_bytes, file_size)
 
-    stride = 8 + frame_bytes + (frame_bytes & 1)
-    available = file_size - first_frame
-    frame_count = 0 if available < frame_bytes else 1 + (available - frame_bytes) // stride
+    frame_count = len(offsets)
     header_count = total_frames - skipped
     if header_count > 0:
         frame_count = min(frame_count, header_count)
@@ -176,8 +179,60 @@ def _read_avi_info(path: Path) -> AviInfo:
             rgb_palette = None
     return AviInfo(
         Path(path), width, height, bit_count, bottom_up, rgb_palette,
-        first_frame, frame_bytes, stride, frame_count, fps, padded=not raw_gray,
+        first_frame, frame_bytes, frame_count, fps, padded=not raw_gray, offsets=tuple(offsets),
     )
+
+
+# Chunks that sit between frames and carry no pixels: OpenDML/standard indexes, the legacy index, padding.
+_NON_FRAME_CHUNK = re.compile(rb"ix\d\d|\d\dix|idx1|indx|JUNK|PAD |\d\d(?:wb|pc)")
+
+
+def _locate_frames(stream, first_frame: int, frame_bytes: int, file_size: int) -> list[int]:
+    """Pixel offset of every frame: walk the chunks from frame 0, skipping non-frame chunks.
+
+    Only 8-byte chunk headers are read. When the bytes where a chunk header should be are not
+    one (damaged data, as FFmpeg/OpenCV also meet), scan forward to the next frame chunk and
+    carry on, so frame numbers follow the chunks that are really there.
+    """
+    frame_chunk = re.compile(rb"\d\d(?:db|dc)" + struct.pack("<I", frame_bytes))
+    offsets: list[int] = []
+    offset = first_frame - 8
+    while offset + 8 <= file_size:
+        stream.seek(offset)
+        header = stream.read(8)
+        if len(header) < 8:
+            break
+        chunk_id, size = struct.unpack("<4sI", header)
+        if chunk_id in (b"RIFF", b"LIST"):
+            offset += 12  # step into the next RIFF segment / movi list
+            continue
+        end = offset + 8 + size + (size & 1)
+        if chunk_id[2:] in (b"db", b"dc") and chunk_id[:2].isdigit() and size in (0, frame_bytes):
+            if size and end - (size & 1) <= file_size:
+                offsets.append(offset + 8)
+            offset = end
+            continue
+        if _NON_FRAME_CHUNK.fullmatch(chunk_id) and end <= file_size:
+            offset = end
+            continue
+        offset = _resync(stream, offset + 1, file_size, frame_chunk)
+        if offset is None:
+            break
+    return offsets
+
+
+def _resync(stream, start: int, file_size: int, frame_chunk: re.Pattern) -> int | None:
+    """Offset of the next frame chunk header at or after ``start``, or None."""
+    block = 1 << 20
+    position = start
+    while position + 8 <= file_size:
+        stream.seek(position)
+        data = stream.read(block + 7)
+        match = frame_chunk.search(data)
+        if match:
+            return position + match.start()
+        position += block
+    return None
 
 
 def _parse_hdrl(header: bytes) -> tuple[int, bytes | None, bytes | None, bytes]:
@@ -246,14 +301,7 @@ class AviReader:
 
     def _read(self, stream, index: int) -> bytes:
         info = self.info
-        stream.seek(info.first_frame + index * info.stride - 8)
-        header = stream.read(8)
-        chunk_id, size = struct.unpack("<4sI", header) if len(header) == 8 else (b"", 0)
-        if chunk_id[2:] not in (b"db", b"dc") or size != info.frame_bytes:
-            raise VideoFormatError(
-                f"Frame {index} is not where a fixed-size uncompressed frame should be; "
-                "this video cannot be read frame by frame"
-            )
+        stream.seek(info.offsets[index])
         data = stream.read(info.frame_bytes)
         if len(data) != info.frame_bytes:
             raise VideoFormatError(f"Frame {index} is incomplete")
